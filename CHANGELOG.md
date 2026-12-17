@@ -7,6 +7,10 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 
 ## [Unreleased]
 
+### Added
+
+- `H1Service::reject`, a provided method that lets the service shape the responses this crate answers on its own after a request head is parsed: every `framing::decide` rejection (`400`, `413` for a declared `Content-Length` over `Limits::max_body_bytes`, `501`) and the `Limits::handler_timeout` `503`. It gets the parsed `Head` and the status, and may return a response with its own fields and body — CORS fields, so a browser sees the `413` or `503` instead of a network error, or an error envelope. The transport still owns the status (a different one in the returned response is overridden), the close (`Connection: close`, as for the bare answer), and the framing (a returned `Content-Length` or `Transfer-Encoding` is dropped and the writer frames the body). The response goes through the normal writer, so its fields are validated as a handler's are, and a `HEAD` request gets no body. The request body is never read. The default returns `None` and keeps today's bare answer byte for byte, so every existing service compiles and behaves as before. Failures with no parsed head (`400` for a head that does not parse, `431`, `505`, the header-timeout `408`) and the body-timeout `408` stay bare. Both backends; under `hyper-backend` the framing faults hyper refuses during head parsing stay bare, as recorded in BACKENDS.md. With `handler_timeout` set, each request's head is cloned (reference counts and the inline field array, not the header bytes) so it is still available for the `503`.
+
 ## [0.7.2] - 2026-12-04
 
 ### Changed
