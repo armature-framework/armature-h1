@@ -1253,32 +1253,33 @@ where
     /// Answer a request refused after its head was parsed, then close.
     ///
     /// The service's [`H1Service::reject`] response when it shapes one, the
-    /// bare [`write_error`](Self::write_error) answer otherwise. A shaped one
-    /// goes through [`write_response`](Self::write_response), so its fields
-    /// get the writer's validation and framing, under what the transport
-    /// still owns: `status`, the close, and the framing fields, which are
-    /// dropped so the writer frames the body it actually sends. The request
-    /// body is never read.
+    /// bare [`write_error`](Self::write_error) answer otherwise (including for
+    /// a streamed body; see [`shaped_rejection`](crate::service::shaped_rejection)).
+    /// A shaped one goes through [`write_response`](Self::write_response), so
+    /// its fields get the writer's validation and framing, under what the
+    /// transport still owns: `status`, the close, and the framing fields. The
+    /// request body is never read.
     ///
     /// Best effort and always `Ok`, as `write_error` is: the connection ends
     /// either way, and a peer that is already gone is nothing to report.
     async fn write_rejection(&mut self, head: &Head, status: u16) -> io::Result<()> {
-        let Some(mut resp) = self.service.reject(head, status) else {
+        // Earlier pipelined responses may be waiting in `out`, finished before
+        // this request was even parsed. `reject` is the service's code, so they
+        // sit in a `HeldOutput` while it runs, as they do while `call` is
+        // first polled: a `reject` that panics does not take them down with it.
+        let held = (!self.out.is_empty()).then(|| HeldOutput {
+            shared: self.shared.clone(),
+            bytes: Some(self.out.split()),
+        });
+        let shaped = crate::service::shaped_rejection(self.service.reject(head, status), status);
+        if let Some(mut held) = held {
+            let mut bytes = held.bytes.take().unwrap_or_default();
+            bytes.unsplit(std::mem::take(&mut self.out));
+            self.out = bytes;
+        }
+        let Some(resp) = shaped else {
             return self.write_error(head.version, status).await;
         };
-        resp.status = status;
-        resp.headers.retain(|(id, _)| {
-            !matches!(
-                id.canonical(),
-                HeaderId::ContentLength | HeaderId::TransferEncoding
-            )
-        });
-        // No request body is awaited: the handler never ran, or has been
-        // dropped with its `Body`. Marked so a streamed rejection body is not
-        // held to a body deadline — this request's, or a stale one from the
-        // last — that bounds nothing here; `write_timeout` still bounds every
-        // flush of it.
-        self.shared.borrow_mut().body_finished = true;
         let _ = self
             .write_response(
                 head.version,

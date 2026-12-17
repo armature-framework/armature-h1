@@ -985,6 +985,36 @@ pub trait H1Service {
     }
 }
 
+/// What the transport sends of an [`H1Service::reject`] response for a
+/// rejection with `status`, or `None` for the bare answer.
+///
+/// Shared by both backends so they hold a shaped rejection to the same rules:
+/// the status is forced to `status`, and a returned `Content-Length` or
+/// `Transfer-Encoding` is dropped so the writer frames the body it actually
+/// sends. A [`ResponseBody::Stream`] is refused outright, falling back to the
+/// bare answer: a rejection is written after the handler's window is over (or
+/// in place of it), so no deadline bounds how long a stream may take to
+/// yield, and a stream that never did would hold the connection past the very
+/// `handler_timeout` or `body_timeout` that caused the rejection.
+pub(crate) fn shaped_rejection(resp: Option<Response>, status: u16) -> Option<Response> {
+    let mut resp = resp?;
+    if matches!(resp.body, ResponseBody::Stream(_)) {
+        tracing::warn!(
+            status,
+            "H1Service::reject returned a streamed body; sending the bare rejection"
+        );
+        return None;
+    }
+    resp.status = status;
+    resp.headers.retain(|(id, _)| {
+        !matches!(
+            id.canonical(),
+            HeaderId::ContentLength | HeaderId::TransferEncoding
+        )
+    });
+    Some(resp)
+}
+
 impl<F, Fut> H1Service for F
 where
     F: Fn(Request) -> Fut,

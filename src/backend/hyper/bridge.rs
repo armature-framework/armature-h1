@@ -369,10 +369,10 @@ fn from_wire(v: ::hyper::http::Version) -> Option<Version> {
 /// A rejection with a head to show: the service's [`H1Service::reject`]
 /// response, held to what the transport owns, or the bare [`reject`].
 ///
-/// Parity with `conn::Connection::write_rejection`: the status is forced to
-/// `status`, the service's framing fields are dropped (hyper frames from the
-/// body, and [`convert_response`] would drop a stale one anyway), and the
-/// response closes the connection. Enters [`Phase::Write`] itself, because the
+/// Parity with `conn::Connection::write_rejection`: the rules are
+/// [`shaped_rejection`](crate::service::shaped_rejection)'s (status forced,
+/// framing fields dropped, a stream refused), and the response closes the
+/// connection. Enters [`Phase::Write`] itself, because the
 /// `HEAD` end-of-stream note below must follow it.
 fn shaped_reject<S: H1Service>(
     service: &S,
@@ -382,28 +382,17 @@ fn shaped_reject<S: H1Service>(
     clock: Rc<PhaseClock>,
 ) -> BridgeResponse {
     clock.set(Phase::Write);
-    let Some(mut resp) = service.reject(head, status) else {
+    let Some(resp) = crate::service::shaped_rejection(service.reject(head, status), status) else {
         return reject(status, head.version, clock);
     };
-    resp.status = status;
-    resp.headers.retain(|(id, _)| {
-        !matches!(
-            id.canonical(),
-            HeaderId::ContentLength | HeaderId::TransferEncoding
-        )
-    });
     let is_head_request = head.method == Method::Head;
     // As for a handler's response: hyper never polls a `HEAD` response's body,
-    // so its end is signalled on hyper's behalf, and only a stream hyper will
-    // poll is reported as one.
+    // so its end is signalled on hyper's behalf. A shaped rejection is never a
+    // stream (`shaped_rejection` refuses one), so nothing streams.
     if is_head_request {
         clock.note_body_end();
     }
-    clock.set_response_streams(
-        matches!(resp.body, crate::service::ResponseBody::Stream(_))
-            && !is_head_request
-            && !crate::write::forbids_body_framing(status),
-    );
+    clock.set_response_streams(false);
     convert_response(resp, cfg, head.version, clock, false, is_head_request)
 }
 
