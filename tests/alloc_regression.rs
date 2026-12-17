@@ -412,6 +412,91 @@ fn chunked_post_stays_within_budget() {
     );
 }
 
+// Nineteen header fields: past `HeaderVec`'s 16 inline slots, so the parsed
+// head's field array spills to the heap. Every name is well-known or
+// lowercase, so none takes the lowercasing-copy branch the mixed-case fixture
+// measures: the spill is the only parse-side allocation.
+macro_rules! nineteen_fields {
+    () => {
+        "Host: a.example\r\n\
+User-Agent: Mozilla/5.0\r\n\
+Accept: text/html\r\n\
+Accept-Language: en-US\r\n\
+Accept-Encoding: gzip\r\n\
+Connection: keep-alive\r\n\
+Cache-Control: max-age=0\r\n\
+x-f01: 1\r\n\
+x-f02: 2\r\n\
+x-f03: 3\r\n\
+x-f04: 4\r\n\
+x-f05: 5\r\n\
+x-f06: 6\r\n\
+x-f07: 7\r\n\
+x-f08: 8\r\n\
+x-f09: 9\r\n\
+x-f10: 10\r\n\
+x-f11: 11\r\n\
+x-f12: 12\r\n"
+    };
+}
+
+/// A `GET` with [`nineteen_fields!`] and nothing else: the baseline for the
+/// spilled-head `POST` below.
+const MANY_FIELDS_GET: &[u8] = concat!("GET / HTTP/1.1\r\n", nineteen_fields!(), "\r\n").as_bytes();
+
+/// The same fields plus `Content-Length` (twenty in all) and a five-byte body.
+const MANY_FIELDS_POST: &[u8] = concat!(
+    "POST / HTTP/1.1\r\n",
+    nineteen_fields!(),
+    "Content-Length: 5\r\n\r\nhello"
+)
+.as_bytes();
+
+/// One allocation per request: the parse-side spill of a head with more than
+/// 16 fields into a heap-backed `HeaderVec`. No head clone is taken for a
+/// `GET` (no body, no `handler_timeout`), so this is the baseline the `POST`
+/// below is measured against.
+const BUDGET_PER_SPILLED_GET: u64 = 1;
+
+/// [`BUDGET_PER_SPILLED_GET`] plus one: the per-request head clone.
+///
+/// A request with a body under `body_timeout` (on by default) keeps a clone of
+/// its head (src/conn.rs, `reject_head`) so the body-timeout `408` can be
+/// offered to `H1Service::reject`. Cloning copies the field array; within 16
+/// fields it is inline and the clone is free (the zero-budget `POST` rows
+/// above), but a spilled array is a heap `Vec`, and its copy is one more
+/// allocation. Pinned exactly so a second clone, or a clone that starts
+/// copying header bytes, fails here.
+const BUDGET_PER_SPILLED_POST: u64 = BUDGET_PER_SPILLED_GET + 1;
+
+#[test]
+fn many_fields_get_costs_only_the_spill() {
+    let n = 100;
+    let allocs = steady_state_allocs(MANY_FIELDS_GET, hello, 50, n);
+    let per_request = allocs as f64 / n as f64;
+    println!("GET (19 fields): {allocs} over {n} ({per_request:.2}/request)");
+    assert_eq!(
+        allocs,
+        BUDGET_PER_SPILLED_GET * n as u64,
+        "a spilled head must cost exactly its spill: {per_request:.2} per request, \
+         budget is {BUDGET_PER_SPILLED_GET}"
+    );
+}
+
+#[test]
+fn many_fields_post_costs_the_spill_and_one_head_clone() {
+    let n = 100;
+    let allocs = steady_state_allocs(MANY_FIELDS_POST, drain, 50, n);
+    let per_request = allocs as f64 / n as f64;
+    println!("POST (20 fields): {allocs} over {n} ({per_request:.2}/request)");
+    assert_eq!(
+        allocs,
+        BUDGET_PER_SPILLED_POST * n as u64,
+        "a spilled body request must cost its spill plus one head clone: \
+         {per_request:.2} per request, budget is {BUDGET_PER_SPILLED_POST}"
+    );
+}
+
 /// The property that matters most: cost per request must not grow with the
 /// number of requests served.
 ///

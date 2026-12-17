@@ -93,10 +93,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> IoShared<IO> {
         }
     }
 
-    /// Report bytes reaching the transport, which re-arms a write deadline.
-    fn note_write(&self, n: usize) {
-        if n > 0 {
+    /// Report `written`, bytes that just reached the transport: progress that
+    /// re-arms a write deadline, and, in the handler phase, the interim
+    /// `100 Continue` the watchdog may have to finish.
+    fn note_write(&self, written: &[u8]) {
+        if !written.is_empty() {
             self.clock.note_write();
+            self.clock.note_interim_write(written);
         }
     }
 
@@ -104,7 +107,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> IoShared<IO> {
     fn poll_write_from(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let poll = Pin::new(&mut self.io).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &poll {
-            self.note_write(*n);
+            // `get`, not indexing: a transport overstating `n` is its own
+            // bug, not a panic here.
+            self.note_write(buf.get(..*n).unwrap_or(buf));
         }
         poll
     }

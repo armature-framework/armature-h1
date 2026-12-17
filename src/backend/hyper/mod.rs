@@ -33,7 +33,7 @@ pub(crate) mod io;
 
 use super::Backend;
 use crate::Version;
-use crate::conn::{ConnConfig, LocalShutdown, shutdown_signalled};
+use crate::conn::{CONTINUE, ConnConfig, LocalShutdown, shutdown_signalled};
 use crate::deadline::ConnDeadline;
 use crate::header::HeaderVec;
 use crate::limits::Limits;
@@ -98,6 +98,19 @@ pub(crate) struct PhaseClock {
     /// loop writes (`conn.rs`, the `write_error(version, 408)` after the
     /// handler-phase deadline, which is unconditional).
     wrote_bytes: Cell<bool>,
+    /// How many bytes of hyper's interim `100 Continue` ([`CONTINUE`]) the
+    /// current request has put on the wire, counted from writes taken in
+    /// [`Phase::Handler`]. Between `1` and `CONTINUE.len() - 1` the interim
+    /// response is half-sent: the peer is mid-parse of it, and anything
+    /// written after hyper is dropped — the body-phase 408 — has to finish it
+    /// first, or it lands inside the `100`'s status line.
+    interim_sent: Cell<usize>,
+    /// Set when a write taken in [`Phase::Handler`] is *not* the next stretch
+    /// of [`CONTINUE`]. hyper writes nothing else there today, so this is a
+    /// guard against a future hyper doing so: bytes this crate cannot account
+    /// for are treated like a final response's (`wrote_bytes`), and the 408
+    /// is suppressed rather than guessed into place.
+    interim_foreign: Cell<bool>,
     /// Whether the current response body has reported end-of-stream. Half of
     /// the "response finished" signal; the other half is a drained write
     /// buffer, which is a successful flush.
@@ -138,6 +151,8 @@ impl PhaseClock {
             phase: Cell::new(phase),
             generation: Cell::new(0),
             wrote_bytes: Cell::new(false),
+            interim_sent: Cell::new(0),
+            interim_foreign: Cell::new(false),
             body_done: Cell::new(false),
             detached: Cell::new(false),
             request_body_finished: RefCell::new(Rc::new(Cell::new(false))),
@@ -178,6 +193,8 @@ impl PhaseClock {
         }
         if matches!(p, Phase::Idle | Phase::Handler) {
             self.wrote_bytes.set(false);
+            self.interim_sent.set(0);
+            self.interim_foreign.set(false);
             self.body_done.set(false);
         }
         if p == Phase::Handler {
@@ -216,6 +233,40 @@ impl PhaseClock {
         }
         if self.phase.get() == Phase::Write {
             self.bump();
+        }
+    }
+
+    /// Account `written`, bytes that just reached the transport, against
+    /// hyper's interim `100 Continue`; see `interim_sent`. Only writes taken
+    /// in [`Phase::Handler`] count: that is the one phase whose writes are
+    /// interim.
+    pub(crate) fn note_interim_write(&self, written: &[u8]) {
+        if self.detached.get() || self.phase.get() != Phase::Handler || written.is_empty() {
+            return;
+        }
+        let at = self.interim_sent.get();
+        if CONTINUE.get(at..at + written.len()) == Some(written) {
+            self.interim_sent.set(at + written.len());
+        } else {
+            self.interim_foreign.set(true);
+        }
+    }
+
+    /// What is still owed of the interim response before a final one may
+    /// follow: the unsent tail of a half-sent `100 Continue` (empty when none
+    /// was begun, or it went out whole), or `None` when writes this crate
+    /// cannot account for are on the wire and nothing may follow at all.
+    ///
+    /// A `100` hyper only *buffered* — none of it written — is not owed: it
+    /// went with hyper's connection, and the native loop drops one not yet
+    /// begun the same way (`settle_continue`).
+    pub(crate) fn interim_tail(&self) -> Option<&'static [u8]> {
+        if self.interim_foreign.get() {
+            return None;
+        }
+        match self.interim_sent.get() {
+            0 => Some(&[]),
+            at => Some(&CONTINUE[at..]),
         }
     }
 
@@ -363,13 +414,17 @@ async fn watchdog(clock: &PhaseClock, limits: &Limits, deadline: &mut ConnDeadli
 ///
 /// Byte-for-byte what `Connection::write_error` emits: same writer, same
 /// header set, same `Connection: close`.
+///
+/// `interim_tail` goes out first: the unsent rest of a half-sent
+/// `100 Continue` (see [`PhaseClock::interim_tail`]), empty when none is owed.
 async fn write_error_close<IO: AsyncRead + AsyncWrite + Unpin>(
     shared: &Rc<RefCell<IoShared<IO>>>,
     date: &Rc<RefCell<DateCache>>,
+    interim_tail: &[u8],
     version: Version,
     status: u16,
 ) {
-    let mut out = bytes::BytesMut::new();
+    let mut out = bytes::BytesMut::from(interim_tail);
     {
         let mut date = date.borrow_mut();
         let date_bytes = date.get(std::time::SystemTime::now());
@@ -384,6 +439,67 @@ async fn write_error_close<IO: AsyncRead + AsyncWrite + Unpin>(
             date_bytes,
             false,
         );
+    }
+    let mut io = SharedIo(shared.clone());
+    use tokio::io::AsyncWriteExt;
+    let _ = io.write_all(&out).await;
+    let _ = io.flush().await;
+}
+
+/// Write the service's shaped rejection for `head` after hyper's future is
+/// gone, then leave the connection to close.
+///
+/// Byte-for-byte what the native loop's `write_rejection` emits through
+/// `write_response` for the same response: the same writer, the configured
+/// `Server` field unless the response names one, `Connection: close`, and no
+/// body for a `HEAD`. `resp` has been through
+/// [`shaped_rejection`](crate::service::shaped_rejection), so its status is
+/// the transport's, its framing fields are gone and its body is never a
+/// stream. `interim_tail` goes out first, as for
+/// [`write_error_close`].
+async fn write_shaped_close<IO: AsyncRead + AsyncWrite + Unpin>(
+    shared: &Rc<RefCell<IoShared<IO>>>,
+    date: &Rc<RefCell<DateCache>>,
+    interim_tail: &[u8],
+    cfg: &ConnConfig,
+    head: &crate::Head,
+    resp: &crate::Response,
+) {
+    let mut headers = resp.headers.clone();
+    if let Some(name) = &cfg.server_name
+        && !headers
+            .iter()
+            .any(|(id, _)| id.canonical() == &crate::HeaderId::Server)
+    {
+        headers.push((crate::HeaderId::Server, name.clone()));
+    }
+    let body = match &resp.body {
+        crate::ResponseBody::Full(b) => OutBody::Fixed(b.clone()),
+        _ => OutBody::None,
+    };
+    let is_head_request = head.method == crate::Method::Head;
+    let mut out = bytes::BytesMut::from(interim_tail);
+    {
+        let mut date = date.borrow_mut();
+        let date_bytes = date.get(std::time::SystemTime::now());
+        write::write_head_for(
+            &mut out,
+            head.version,
+            &ResponseHead {
+                status: resp.status,
+                headers,
+            },
+            &body,
+            date_bytes,
+            false,
+            is_head_request,
+        );
+    }
+    if let OutBody::Fixed(b) = &body
+        && !is_head_request
+        && !write::forbids_body_framing(resp.status)
+    {
+        out.extend_from_slice(b);
     }
     let mut io = SharedIo(shared.clone());
     use tokio::io::AsyncWriteExt;
@@ -437,6 +553,10 @@ impl Backend for HyperBackend {
         let upgrade_slot = Rc::new(RefCell::new(None));
         let sent_101 = Rc::new(Cell::new(false));
         let req_version = Rc::new(Cell::new(Version::Http11));
+        let reject_head = Rc::new(RefCell::new(None));
+        // Kept for the watchdog's 408, which is written after the bridge (and
+        // hyper's connection with it) is gone.
+        let reject_service = service.clone();
         let bridge = Bridge {
             service,
             cfg: cfg.clone(),
@@ -444,6 +564,7 @@ impl Backend for HyperBackend {
             sent_101: sent_101.clone(),
             phase: clock.clone(),
             req_version: req_version.clone(),
+            reject_head: reject_head.clone(),
             peer,
         };
 
@@ -570,24 +691,75 @@ impl Backend for HyperBackend {
                 // interim `100 Continue`, which `note_write` deliberately does
                 // not latch (it is defined to be followed by a final response,
                 // and native writes its 408 after one too).
+                //
+                // That interim response can itself be half-sent, though: a
+                // short write leaves its tail in hyper's write buffer, which
+                // went with `conn` above. hyper's buffer cannot be recovered
+                // (`into_parts` hands back the IO and the read buffer only),
+                // but the bytes it held are known — hyper writes exactly
+                // `CONTINUE` — and the clock counted how many reached the
+                // wire. So the tail is written ahead of the 408, which is what
+                // native's `settle_continue` does before any final response;
+                // the peer, mid-parse of the `100`, sees it finish and then the
+                // 408. Closing silently instead would leave a peer that waited
+                // on `Expect` with no answer at all, where native gives one.
+                // Only Handler-phase writes the clock cannot match against
+                // `CONTINUE` (none today) suppress the 408: guessing a final
+                // response into unknown bytes is the splice this guards.
                 debug_assert!(
                     phase != Phase::Handler || !clock.wrote_bytes(),
                     "no final-response bytes can be on the wire in Phase::Handler; \
                      a new transition into it, or latching interim writes, would \
                      silently start suppressing the body-timeout 408",
                 );
-                if !clock.wrote_bytes() {
+                let interim_tail = match phase {
+                    Phase::Handler => clock.interim_tail(),
+                    _ => Some(&[][..]),
+                };
+                if !clock.wrote_bytes()
+                    && let Some(interim_tail) = interim_tail
+                {
                     // Deadline the write too. This is the one serving-path
                     // await reached *because* the peer misbehaved, and a peer
                     // with a zero receive window can leave it Pending forever
                     // — pinning the task, the fd and the shared IO with no
                     // timeout at all. `write_timeout` is the deadline that
                     // governs every other write on the connection.
+                    //
+                    // A body-phase 408 has a head, kept by the bridge, so it
+                    // is offered to `H1Service::reject` as natively. The
+                    // handler's future went with `conn`, so nothing it held
+                    // is alive while the service's `reject` runs.
+                    let shaped = match phase {
+                        Phase::Handler => reject_head.borrow_mut().take().and_then(|head| {
+                            crate::service::shaped_rejection(reject_service.reject(&head, 408), 408)
+                                .map(|resp| (head, resp))
+                        }),
+                        _ => None,
+                    };
                     deadline.arm(cfg.limits.write_timeout);
                     tokio::select! {
                         biased;
                         () = deadline.expired() => {}
-                        () = write_error_close(&shared, &date, version, 408) => {}
+                        () = async {
+                            match &shaped {
+                                Some((head, resp)) => {
+                                    write_shaped_close(
+                                        &shared,
+                                        &date,
+                                        interim_tail,
+                                        &cfg,
+                                        head,
+                                        resp,
+                                    )
+                                    .await;
+                                }
+                                None => {
+                                    write_error_close(&shared, &date, interim_tail, version, 408)
+                                        .await;
+                                }
+                            }
+                        } => {}
                     }
                 }
                 Ok(None)
@@ -1016,6 +1188,98 @@ mod tests {
         assert!(
             out.contains("HTTP/1.1 408"),
             "the interim response must not suppress the 408: {out:?}"
+        );
+    }
+
+    /// A service whose `reject` shapes every transport answer, for the
+    /// partial-interim tests below.
+    struct ShapesRejections;
+
+    impl crate::H1Service for ShapesRejections {
+        type Future = Pin<Box<dyn Future<Output = Response>>>;
+
+        fn call(&self, req: Request) -> Self::Future {
+            Box::pin(echo(req))
+        }
+
+        fn reject(&self, _head: &crate::Head, status: u16) -> Option<Response> {
+            Some(Response::new(status).header(
+                crate::header::intern("access-control-allow-origin"),
+                Bytes::from_static(b"*"),
+            ))
+        }
+    }
+
+    /// Run an `Expect: 100-continue` request whose body never arrives over a
+    /// transport too small for the whole interim response, so hyper's `100`
+    /// is only partly flushed when `body_timeout` fires. The client reads
+    /// nothing until well after the expiry, then everything to EOF.
+    async fn partial_interim_then_body_timeout<S>(service: S) -> String
+    where
+        S: crate::H1Service + 'static,
+    {
+        // 8 bytes: smaller than `HTTP/1.1 100 Continue\r\n\r\n` (25), so the
+        // interim write stops part-way and stays there until the client reads.
+        let (mut client, server) = tokio::io::duplex(8);
+        let limits = Limits {
+            body_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let local = tokio::task::LocalSet::new();
+        let task = local.spawn_local(HyperBackend::serve(
+            server,
+            Rc::new(service),
+            cfg(limits),
+            Rc::new(RefCell::new(DateCache::new())),
+            Bytes::new(),
+            None,
+            None,
+        ));
+        local
+            .run_until(async move {
+                client
+                    .write_all(
+                        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\
+                          Expect: 100-continue\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                // Well past `body_timeout`, with the interim stuck part-way.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let mut out = Vec::new();
+                let _ = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut out))
+                    .await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+                String::from_utf8_lossy(&out).into_owned()
+            })
+            .await
+    }
+
+    /// A body-phase 408 must never be spliced into a partly flushed interim
+    /// `100 Continue`. hyper's connection, and the unsent tail of the `100` in
+    /// its write buffer, are dropped before the 408 is written; the peer is
+    /// already parsing the `100`, so it is finished first, as the native
+    /// loop's `settle_continue` does. Bare answer.
+    #[tokio::test]
+    async fn a_partly_flushed_100_continue_is_finished_before_the_bare_408() {
+        let out = partial_interim_then_body_timeout(echo).await;
+        assert!(
+            out.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 408"),
+            "the 408 must follow a whole interim response, not be spliced into it: {out:?}"
+        );
+    }
+
+    /// The same for the shaped 408 `H1Service::reject` produces.
+    #[tokio::test]
+    async fn a_partly_flushed_100_continue_is_finished_before_the_shaped_408() {
+        let out = partial_interim_then_body_timeout(ShapesRejections).await;
+        assert!(
+            out.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 408"),
+            "the 408 must follow a whole interim response, not be spliced into it: {out:?}"
+        );
+        assert!(
+            out.contains("access-control-allow-origin: *"),
+            "the 408 is the shaped one: {out:?}"
         );
     }
 
@@ -1606,7 +1870,54 @@ mod tests {
     /// broken rule shows up there as a wrong status or a wall-clock margin,
     /// several hundred milliseconds later. These are the rules themselves.
     mod phase_clock {
-        use super::super::{Phase, PhaseClock};
+        use super::super::{CONTINUE, Phase, PhaseClock};
+
+        /// The interim tail owed before a body-phase 408: nothing when no
+        /// `100` byte went out or all of them did, the rest of `CONTINUE`
+        /// when a short write split it, and `None` (no 408 at all) once a
+        /// Handler-phase write is not the next stretch of `CONTINUE`. A fresh
+        /// request starts the count over, and other phases' writes never
+        /// count.
+        #[test]
+        fn interim_tail_tracks_a_half_sent_100_continue() {
+            let c = PhaseClock::new(Phase::Handler);
+            assert_eq!(
+                c.interim_tail(),
+                Some(&b""[..]),
+                "nothing sent, nothing owed"
+            );
+            c.note_interim_write(&CONTINUE[..8]);
+            assert_eq!(c.interim_tail(), Some(&CONTINUE[8..]));
+            c.note_interim_write(&CONTINUE[8..20]);
+            assert_eq!(c.interim_tail(), Some(&CONTINUE[20..]));
+            c.note_interim_write(&CONTINUE[20..]);
+            assert_eq!(c.interim_tail(), Some(&b""[..]), "a whole 100 owes nothing");
+
+            c.set(Phase::Handler);
+            c.note_interim_write(b"HTTP/1.1 2");
+            assert_eq!(c.interim_tail(), None, "bytes that are not CONTINUE");
+            c.set(Phase::Handler);
+            assert_eq!(c.interim_tail(), Some(&b""[..]), "a new request resets it");
+
+            c.note_interim_write(&CONTINUE[..25]);
+            c.note_interim_write(b"x");
+            assert_eq!(
+                c.interim_tail(),
+                None,
+                "a write past a whole 100 is foreign"
+            );
+
+            c.set(Phase::Handler);
+            for phase in [Phase::Idle, Phase::Head, Phase::Write] {
+                c.set(phase);
+                c.note_interim_write(b"HTTP/1.1 200 OK\r\n");
+                assert_eq!(
+                    c.interim_tail(),
+                    Some(&b""[..]),
+                    "{phase:?} writes are not interim"
+                );
+            }
+        }
 
         /// `note_write` latches only where a *final* response can be in
         /// flight: `Write` (this crate's responses) and `Head` (hyper's own

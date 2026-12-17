@@ -914,6 +914,120 @@ pub trait H1Service {
 
     /// Handle one request.
     fn call(&self, req: Request) -> Self::Future;
+
+    /// Shape a response this crate answers on its own, after the request head
+    /// was parsed, instead of calling (or finishing) [`call`](Self::call).
+    ///
+    /// The transport refuses some requests itself: a framing rejection from
+    /// [`framing::decide`](crate::framing::decide) (`400`; `413` for a
+    /// declared `Content-Length` over
+    /// [`Limits::max_body_bytes`](crate::Limits::max_body_bytes); `501` for a
+    /// transfer coding it cannot decode); the `408` that answers a request body
+    /// still incomplete at [`Limits::body_timeout`](crate::Limits::body_timeout);
+    /// and the `503` that answers a handler outliving
+    /// [`Limits::handler_timeout`](crate::Limits::handler_timeout).
+    /// By default those answers are bare: a status line, `Date`,
+    /// `Content-Length: 0` and `Connection: close`. An application that puts
+    /// its own fields on every response returns `Some` here. CORS is the case
+    /// in point: without `Access-Control-Allow-Origin` a browser hides the
+    /// `413` or `503` behind a network error (Fetch Standard, "CORS check"),
+    /// and the page cannot tell why its request failed. `None`, the default,
+    /// keeps the bare answer byte for byte.
+    ///
+    /// `head` is the request's parsed head and `status` the status the
+    /// transport decided on. The hook is synchronous and sees only the head:
+    /// on a rejection the request body is never read, by the service or by
+    /// the transport.
+    ///
+    /// The returned response is written by the same writer as one from
+    /// [`call`](Self::call), so it gets the same field validation (a field
+    /// carrying CR, LF or NUL is dropped, never written), the same `Date`, and
+    /// the configured `Server` field. The transport keeps what it owns:
+    ///
+    /// * **Status.** The response goes out with `status`, whatever the
+    ///   returned one says. The status is the transport's finding about the
+    ///   request; a `413` relabelled `200` would tell the client its upload
+    ///   was accepted.
+    /// * **Persistence.** The connection closes after the response, with
+    ///   `Connection: close`, exactly as after the bare answer: a refused
+    ///   request leaves bytes of unknown extent on the wire (RFC 9112
+    ///   section 6.3), and reading them as a next request is request
+    ///   smuggling. A `keep-alive` token on the returned response is dropped.
+    /// * **Framing.** Any `Content-Length` or `Transfer-Encoding` on the
+    ///   returned response is removed, and the writer frames the body it
+    ///   actually sends.
+    /// * **`HEAD`.** The response to a `HEAD` request carries no body (RFC 9110
+    ///   section 9.3.2), as any response to one does.
+    ///
+    /// A body is allowed, so an application can send its usual error
+    /// envelope, but only a whole one: [`ResponseBody::Empty`] or
+    /// [`ResponseBody::Full`]. A [`ResponseBody::Stream`] is refused and the
+    /// bare answer goes out instead (with a `warn!`). A rejection is written
+    /// in place of the handler, or after its deadline ran out, so nothing
+    /// would bound how long a stream took to yield; one that never did would
+    /// hold the connection past the very `handler_timeout` or `body_timeout`
+    /// that caused the rejection. The write itself is bounded by
+    /// [`Limits::write_timeout`](crate::Limits::write_timeout).
+    ///
+    /// For the `408` and the `503` the handler's future, and the request
+    /// [`Body`] with it, has already been dropped when this is called.
+    ///
+    /// Not called where there is no head to show: a request line or header
+    /// section that does not parse (`400`), an oversized head (`431`), an
+    /// unsupported version (`505`), or a head that does not arrive within
+    /// [`Limits::header_timeout`](crate::Limits::header_timeout) (`408`).
+    /// Those stay bare. Under `hyper-backend`, hyper also answers some framing
+    /// faults itself before the service sees the request, and those stay bare
+    /// there: a conflicting or malformed `Content-Length`, and a
+    /// `Transfer-Encoding` whose last coding is not `chunked` (`gzip`), which
+    /// gets hyper's `400` rather than the native `501`. `gzip, chunked` does
+    /// reach `framing::decide` and gets a shaped `501` on both backends.
+    /// `Content-Length` with `Transfer-Encoding` is served, not refused, under
+    /// hyper. See `BACKENDS.md` for both.
+    ///
+    /// The head moves into the [`Request`] handed to [`call`](Self::call), so
+    /// for the `408` and the `503` it is cloned before the handler is called:
+    /// once per request, shared by both, and only when one of them can fire —
+    /// `handler_timeout` is set, or the request has a body and `body_timeout`
+    /// is not switched off. The clone costs reference-count increments and a
+    /// copy of the inline field array, not the header bytes (natively it
+    /// shares the read buffer; under `hyper-backend` the head was already
+    /// copied out of hyper's).
+    #[inline]
+    fn reject(&self, head: &Head, status: u16) -> Option<Response> {
+        let _ = (head, status);
+        None
+    }
+}
+
+/// What the transport sends of an [`H1Service::reject`] response for a
+/// rejection with `status`, or `None` for the bare answer.
+///
+/// Shared by both backends so they hold a shaped rejection to the same rules:
+/// the status is forced to `status`, and a returned `Content-Length` or
+/// `Transfer-Encoding` is dropped so the writer frames the body it actually
+/// sends. A [`ResponseBody::Stream`] is refused outright, falling back to the
+/// bare answer: a rejection is written after the handler's window is over (or
+/// in place of it), so no deadline bounds how long a stream may take to
+/// yield, and a stream that never did would hold the connection past the very
+/// `handler_timeout` or `body_timeout` that caused the rejection.
+pub(crate) fn shaped_rejection(resp: Option<Response>, status: u16) -> Option<Response> {
+    let mut resp = resp?;
+    if matches!(resp.body, ResponseBody::Stream(_)) {
+        tracing::warn!(
+            status,
+            "H1Service::reject returned a streamed body; sending the bare rejection"
+        );
+        return None;
+    }
+    resp.status = status;
+    resp.headers.retain(|(id, _)| {
+        !matches!(
+            id.canonical(),
+            HeaderId::ContentLength | HeaderId::TransferEncoding
+        )
+    });
+    Some(resp)
 }
 
 impl<F, Fut> H1Service for F

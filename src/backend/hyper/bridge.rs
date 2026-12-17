@@ -24,9 +24,13 @@ const REQUEST_LINE_FIXED: usize = 1 + 1 + 8 + 2;
 /// The blank line that ends the header section.
 const HEAD_TERMINATOR: usize = 2;
 
-/// Convert a hyper request head into the bespoke `Head`, enforcing the parity
-/// checks hyper itself does not (header count, cumulative head bytes,
-/// declared body size). `Err` carries the rejection status.
+/// Convert a hyper request head into the bespoke `Head`, enforcing the
+/// head-size and target checks hyper itself does not (header count,
+/// cumulative head bytes, target grammar). `Err` carries the rejection status.
+///
+/// These are the native reader's head-parse failures, which have no head to
+/// show [`H1Service::reject`]. The declared-size check that follows them is
+/// [`declared_body_too_large`], separate because its `413` does have one.
 pub(crate) fn convert_head(
     parts: &::hyper::http::request::Parts,
     limits: &Limits,
@@ -67,26 +71,11 @@ pub(crate) fn convert_head(
     let mut cumulative =
         parts.method.as_str().len() + target_str.len() + REQUEST_LINE_FIXED + HEAD_TERMINATOR;
     let mut headers = HeaderVec::new();
-    let mut declared_len: Option<u64> = None;
     for (name, value) in parts.headers.iter() {
         // `name` + ": " + `value` + CRLF.
         cumulative += name.as_str().len() + 2 + value.as_bytes().len() + 2;
         let id = HeaderId::from_bytes(name.as_str().as_bytes())
             .unwrap_or_else(|| header::intern(name.as_str()));
-        // Read, not validated: hyper has already parsed and checked this field
-        // (rejecting a non-numeric, negative or conflicting `Content-Length`
-        // during head parsing and writing its own `400`), so a value reaching
-        // here is well-formed. This is only where the *declared* size is
-        // recovered for the `max_body_bytes` check below, and a parse that
-        // somehow fails simply leaves the check to the body reader. The `trim`
-        // is defensive against surrounding whitespace, not an enforcement
-        // point.
-        if id == HeaderId::ContentLength
-            && let Ok(s) = std::str::from_utf8(value.as_bytes())
-            && let Ok(n) = s.trim().parse::<u64>()
-        {
-            declared_len = Some(n);
-        }
         headers.push((id, Bytes::copy_from_slice(value.as_bytes())));
     }
     if cumulative > limits.max_head_bytes {
@@ -100,14 +89,30 @@ pub(crate) fn convert_head(
     if crate::parse::validate_request_target(target_str.as_bytes(), &method).is_err() {
         return Err(400);
     }
-    if declared_len.is_some_and(|n| n > limits.max_body_bytes) {
-        return Err(413);
-    }
 
     let target =
         ByteStr::from_utf8(Bytes::from(target_str.into_bytes())).expect("http::Uri is valid UTF-8");
 
     Ok(Head::new(method, target, version, headers))
+}
+
+/// Whether `head` declares a body over `limits.max_body_bytes`.
+///
+/// Checked straight after [`convert_head`] and before `framing::decide`, the
+/// order conversion always checked it in, so which status wins for a head with
+/// several faults is unchanged.
+///
+/// Read, not validated: hyper has already parsed and checked the field
+/// (rejecting a non-numeric, negative or conflicting `Content-Length` during
+/// head parsing and writing its own `400`), so a value reaching here is
+/// well-formed. This only recovers the *declared* size, and a parse that
+/// somehow fails leaves the check to the body reader. The `trim` is defensive
+/// against surrounding whitespace, not an enforcement point.
+fn declared_body_too_large(head: &Head, limits: &Limits) -> bool {
+    head.all(&HeaderId::ContentLength)
+        .filter_map(|v| std::str::from_utf8(v).ok()?.trim().parse::<u64>().ok())
+        .last()
+        .is_some_and(|n| n > limits.max_body_bytes)
 }
 
 /// Adapts an [`H1Service`] to hyper's `Service` trait over `Incoming`
@@ -125,6 +130,13 @@ pub(crate) struct Bridge<S> {
     /// writes on a body-phase expiry: the native loop echoes the request's
     /// version there (`conn.rs`, `write_error(version, 408)`).
     pub(crate) req_version: Rc<Cell<Version>>,
+    /// A copy of the head of the request whose handler is running, kept while
+    /// a `body_timeout` 408 or `handler_timeout` 503 can answer it, so either
+    /// can be offered to [`H1Service::reject`]. Shared with the watchdog,
+    /// which writes the 408 after hyper's future is gone; `None` outside the
+    /// handler window and when neither deadline applies. One copy per
+    /// request, shared by both answers.
+    pub(crate) reject_head: Rc<RefCell<Option<Head>>>,
     /// Stamped onto every bridged request, matching the native loop's
     /// [`Request::peer`](crate::Request::peer). Taken from the accept call
     /// rather than from hyper, which does not carry the address.
@@ -147,6 +159,7 @@ impl<S: H1Service + 'static>
         let sent_101 = self.sent_101.clone();
         let phase = self.phase.clone();
         let req_version = self.req_version.clone();
+        let reject_head = self.reject_head.clone();
         let peer = self.peer;
 
         Box::pin(async move {
@@ -161,9 +174,8 @@ impl<S: H1Service + 'static>
             // bounds the wait.
             phase.leave_write().await;
             phase.set(Phase::Handler);
-            phase.set_body_deadline(
-                tokio::time::Instant::now().checked_add(cfg.limits.body_timeout),
-            );
+            let body_deadline = tokio::time::Instant::now().checked_add(cfg.limits.body_timeout);
+            phase.set_body_deadline(body_deadline);
             // Recorded before anything can fail so a 408 raised anywhere in
             // this window carries the request's version, as native's does.
             req_version.set(from_wire(req.version()).unwrap_or(Version::Http11));
@@ -178,14 +190,18 @@ impl<S: H1Service + 'static>
                     return Ok(reject(status, v, phase));
                 }
             };
+            // From here a rejection has a head, so the service may shape it,
+            // as `framing::decide`'s are shaped natively.
+            if declared_body_too_large(&head, &cfg.limits) {
+                return Ok(shaped_reject(&*service, &head, 413, &cfg, phase));
+            }
 
             // Reuse the bespoke framing decision table so anything hyper let
             // through is still rejected exactly where the native stack would.
             let kind = match crate::framing::decide(&head, &cfg.limits) {
                 Ok(k) => k,
                 Err(e) => {
-                    phase.set(Phase::Write);
-                    return Ok(reject(e.status(), head.version, phase));
+                    return Ok(shaped_reject(&*service, &head, e.status(), &cfg, phase));
                 }
             };
 
@@ -223,6 +239,12 @@ impl<S: H1Service + 'static>
             let body_io: Rc<RefCell<dyn crate::service::BodyIo>> = Rc::new(RefCell::new(
                 HyperBodyIo::new(incoming, trailers_slot.clone()).with_clock(phase.clone()),
             ));
+            // As natively: only a body awaited under a deadline can earn the
+            // watchdog's 408.
+            let awaits_body = !matches!(
+                kind,
+                crate::framing::BodyKind::None | crate::framing::BodyKind::Length(0)
+            );
             let body = Body::from_backend(
                 kind,
                 body_io,
@@ -232,20 +254,39 @@ impl<S: H1Service + 'static>
                 trailers_slot,
             );
 
+            // The head moves into the `Request`; one copy is kept for the 503
+            // and the watchdog's 408, as natively, and only when one of them
+            // can happen.
+            *reject_head.borrow_mut() = (cfg.limits.handler_timeout.is_some()
+                || (awaits_body && body_deadline.is_some()))
+            .then(|| head.clone());
             let call = service.call(Request { head, body, peer });
             // Parity with `conn::Connection::serve`: `handler_timeout` bounds
-            // the handler and answers a bare 503 — the same `reject` shape
-            // native's `write_error` produces — then the connection closes.
+            // the handler and answers a 503 — bare, the same `reject` shape
+            // native's `write_error` produces, unless the service shapes it —
+            // then the connection closes. The timed-out handler is dropped
+            // before the 503 is built, as natively.
             let mut resp = match cfg.limits.handler_timeout {
                 Some(after) => match tokio::time::timeout(after, call).await {
                     Ok(resp) => resp,
                     Err(_) => {
-                        phase.set(Phase::Write);
-                        return Ok(reject(503, version, phase));
+                        let head = reject_head.borrow_mut().take();
+                        return Ok(match head {
+                            Some(head) => shaped_reject(&*service, &head, 503, &cfg, phase),
+                            // Unreachable: the copy is kept whenever a
+                            // `handler_timeout` is set.
+                            None => {
+                                phase.set(Phase::Write);
+                                reject(503, version, phase)
+                            }
+                        });
                     }
                 },
                 None => call.await,
             };
+            // The handler window is over: no 408 or 503 can answer this
+            // request any more.
+            reject_head.borrow_mut().take();
             // Parity with `conn::write_response`: a status no final response
             // can carry becomes a 500, without the fields and body that went
             // with it, and the connection closes.
@@ -348,6 +389,36 @@ fn from_wire(v: ::hyper::http::Version) -> Option<Version> {
         ::hyper::http::Version::HTTP_10 => Some(Version::Http10),
         _ => None,
     }
+}
+
+/// A rejection with a head to show: the service's [`H1Service::reject`]
+/// response, held to what the transport owns, or the bare [`reject`].
+///
+/// Parity with `conn::Connection::write_rejection`: the rules are
+/// [`shaped_rejection`](crate::service::shaped_rejection)'s (status forced,
+/// framing fields dropped, a stream refused), and the response closes the
+/// connection. Enters [`Phase::Write`] itself, because the
+/// `HEAD` end-of-stream note below must follow it.
+fn shaped_reject<S: H1Service>(
+    service: &S,
+    head: &Head,
+    status: u16,
+    cfg: &ConnConfig,
+    clock: Rc<PhaseClock>,
+) -> BridgeResponse {
+    clock.set(Phase::Write);
+    let Some(resp) = crate::service::shaped_rejection(service.reject(head, status), status) else {
+        return reject(status, head.version, clock);
+    };
+    let is_head_request = head.method == Method::Head;
+    // As for a handler's response: hyper never polls a `HEAD` response's body,
+    // so its end is signalled on hyper's behalf. A shaped rejection is never a
+    // stream (`shaped_rejection` refuses one), so nothing streams.
+    if is_head_request {
+        clock.note_body_end();
+    }
+    clock.set_response_streams(false);
+    convert_response(resp, cfg, head.version, clock, false, is_head_request)
 }
 
 /// An empty rejection response that also closes the connection, matching the
@@ -660,14 +731,19 @@ mod tests {
             max_body_bytes: 4,
             ..Default::default()
         };
-        let p = parts(
-            ::hyper::http::Request::builder()
-                .method("POST")
-                .uri("/")
-                .header("host", "a")
-                .header("content-length", "10"),
-        );
-        assert_eq!(convert_head(&p, &limits), Err(413));
+        let declaring = |len: &str| {
+            let p = parts(
+                ::hyper::http::Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("host", "a")
+                    .header("content-length", len),
+            );
+            // Converted: the 413 has a head, which `H1Service::reject` sees.
+            convert_head(&p, &limits).expect("a head that fits converts")
+        };
+        assert!(declared_body_too_large(&declaring("10"), &limits));
+        assert!(!declared_body_too_large(&declaring("4"), &limits));
     }
 
     /// The cumulative count is the request line and header section byte for
