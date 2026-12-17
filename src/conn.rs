@@ -43,7 +43,11 @@ const STREAM_FLUSH_BYTES: usize = 8 * 1024;
 const PIPELINE_FLUSH_BYTES: usize = 32 * 1024;
 
 /// The interim response for `Expect: 100-continue`.
-const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+///
+/// Byte-for-byte the one hyper writes (`proto/h1/conn.rs`, "automatically
+/// sending 100 Continue"), which is what lets the hyper backend's watchdog
+/// recognise and finish a half-sent one.
+pub(crate) const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 /// Per-connection configuration.
 #[derive(Clone, Debug)]
