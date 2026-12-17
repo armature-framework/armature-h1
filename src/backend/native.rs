@@ -32,6 +32,13 @@ impl<S: H1Service> H1Service for RcService<S> {
     fn call(&self, req: crate::Request) -> Self::Future {
         self.0.call(req)
     }
+
+    // Forwarded, or every service served through `Server` would get the
+    // default and its rejections would stay bare.
+    #[inline]
+    fn reject(&self, head: &crate::Head, status: u16) -> Option<crate::Response> {
+        self.0.reject(head, status)
+    }
 }
 
 #[cfg_attr(feature = "hyper-backend", allow(dead_code))]

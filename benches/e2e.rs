@@ -77,7 +77,7 @@ fn limits() -> Limits {
 ///
 /// The returned handle must be joined after the client is dropped; the connection
 /// ends when its peer closes.
-fn spawn_server<S, Fut>(service: S) -> (DuplexStream, std::thread::JoinHandle<()>)
+fn spawn_server<S, Fut>(service: S, limits: Limits) -> (DuplexStream, std::thread::JoinHandle<()>)
 where
     S: Fn(Request) -> Fut + Copy + Send + 'static,
     Fut: std::future::Future<Output = Response> + 'static,
@@ -94,7 +94,7 @@ where
                 server,
                 Rc::new(service),
                 Rc::new(ConnConfig {
-                    limits: limits(),
+                    limits,
                     tick: Duration::from_millis(50),
                     server_name: None,
                 }),
@@ -138,6 +138,7 @@ fn bench_serve<S, Fut>(
     request: &'static [u8],
     per_iter: usize,
     service: S,
+    limits: Limits,
 ) where
     S: Fn(Request) -> Fut + Copy + Send + 'static,
     Fut: std::future::Future<Output = Response> + 'static,
@@ -146,7 +147,7 @@ fn bench_serve<S, Fut>(
         .enable_all()
         .build()
         .expect("client runtime");
-    let (mut client, server_thread) = spawn_server(service);
+    let (mut client, server_thread) = spawn_server(service, limits);
     let mut scratch = vec![0u8; 256 * 1024];
 
     // Warm both connections' buffers so the measured iterations are
@@ -174,11 +175,49 @@ fn bench_serve<S, Fut>(
 
 fn benches(c: &mut Criterion) {
     let mut g = c.benchmark_group("serve");
-    bench_serve(&mut g, "keepalive_get", MINIMAL_GET, 1, hello);
-    bench_serve(&mut g, "browser_get", BROWSER_GET, 1, hello);
-    bench_serve(&mut g, "fixed_body_post", FIXED_BODY_POST, 1, drain);
-    bench_serve(&mut g, "chunked_post", CHUNKED_POST, 1, drain);
-    bench_serve(&mut g, "pipelined_4_gets", PIPELINED_GETS, 4, hello);
+    bench_serve(&mut g, "keepalive_get", MINIMAL_GET, 1, hello, limits());
+    bench_serve(&mut g, "browser_get", BROWSER_GET, 1, hello, limits());
+    bench_serve(
+        &mut g,
+        "fixed_body_post",
+        FIXED_BODY_POST,
+        1,
+        drain,
+        limits(),
+    );
+    bench_serve(&mut g, "chunked_post", CHUNKED_POST, 1, drain, limits());
+    bench_serve(
+        &mut g,
+        "pipelined_4_gets",
+        PIPELINED_GETS,
+        4,
+        hello,
+        limits(),
+    );
+    // With `handler_timeout` set, every request's head is copied before the
+    // handler runs so a 503 can be shaped by `H1Service::reject`; a body
+    // under `body_timeout` costs the same copy for the 408. These rows price
+    // that copy (one per request) on the paths it applies to.
+    let timed = || Limits {
+        handler_timeout: Some(Duration::from_secs(30)),
+        ..limits()
+    };
+    bench_serve(
+        &mut g,
+        "keepalive_get_handler_timeout",
+        MINIMAL_GET,
+        1,
+        hello,
+        timed(),
+    );
+    bench_serve(
+        &mut g,
+        "browser_get_handler_timeout",
+        BROWSER_GET,
+        1,
+        hello,
+        timed(),
+    );
     g.finish();
 }
 
