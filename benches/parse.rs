@@ -120,5 +120,40 @@ fn bench_framing(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench_parse_head, bench_header_id, bench_framing);
+/// The per-request head copy `H1Service::reject` needs when a `handler_timeout`
+/// is set or a body is awaited under `body_timeout`: the head moves into the
+/// `Request`, and the copy is what is left to offer a 503/408. Reference-count
+/// increments and the inline field array up to 16 fields; past that,
+/// `HeaderVec` has spilled and the copy allocates.
+fn bench_head_clone(c: &mut Criterion) {
+    let limits = Limits::default();
+    let minimal = parse_head(&Bytes::from_static(MINIMAL_GET), &limits)
+        .expect("parses")
+        .expect("complete")
+        .0;
+    let browser = parse_head(&Bytes::from_static(BROWSER_GET), &limits)
+        .expect("parses")
+        .expect("complete")
+        .0;
+    let many = parse_head(&many_headers(), &limits)
+        .expect("parses")
+        .expect("complete")
+        .0;
+
+    let mut g = c.benchmark_group("head_clone");
+    g.bench_function("minimal_get", |b| b.iter(|| black_box(&minimal).clone()));
+    g.bench_function("browser_get_11_headers", |b| {
+        b.iter(|| black_box(&browser).clone())
+    });
+    g.bench_function("96_headers", |b| b.iter(|| black_box(&many).clone()));
+    g.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_parse_head,
+    bench_header_id,
+    bench_framing,
+    bench_head_clone
+);
 criterion_main!(benches);
