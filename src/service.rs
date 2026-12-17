@@ -922,8 +922,10 @@ pub trait H1Service {
     /// [`framing::decide`](crate::framing::decide) (`400`; `413` for a
     /// declared `Content-Length` over
     /// [`Limits::max_body_bytes`](crate::Limits::max_body_bytes); `501` for a
-    /// transfer coding it cannot decode), and the `503` that answers a handler
-    /// outliving [`Limits::handler_timeout`](crate::Limits::handler_timeout).
+    /// transfer coding it cannot decode); the `408` that answers a request body
+    /// still incomplete at [`Limits::body_timeout`](crate::Limits::body_timeout);
+    /// and the `503` that answers a handler outliving
+    /// [`Limits::handler_timeout`](crate::Limits::handler_timeout).
     /// By default those answers are bare: a status line, `Date`,
     /// `Content-Length: 0` and `Connection: close`. An application that puts
     /// its own fields on every response returns `Some` here. CORS is the case
@@ -958,26 +960,39 @@ pub trait H1Service {
     ///   section 9.3.2), as any response to one does.
     ///
     /// A body is allowed, so an application can send its usual error
-    /// envelope. It is written under
-    /// [`Limits::write_timeout`](crate::Limits::write_timeout), as any
-    /// response body is.
+    /// envelope, but only a whole one: [`ResponseBody::Empty`] or
+    /// [`ResponseBody::Full`]. A [`ResponseBody::Stream`] is refused and the
+    /// bare answer goes out instead (with a `warn!`). A rejection is written
+    /// in place of the handler, or after its deadline ran out, so nothing
+    /// would bound how long a stream took to yield; one that never did would
+    /// hold the connection past the very `handler_timeout` or `body_timeout`
+    /// that caused the rejection. The write itself is bounded by
+    /// [`Limits::write_timeout`](crate::Limits::write_timeout).
+    ///
+    /// For the `408` and the `503` the handler's future, and the request
+    /// [`Body`] with it, has already been dropped when this is called.
     ///
     /// Not called where there is no head to show: a request line or header
     /// section that does not parse (`400`), an oversized head (`431`), an
     /// unsupported version (`505`), or a head that does not arrive within
     /// [`Limits::header_timeout`](crate::Limits::header_timeout) (`408`).
-    /// Those stay bare. So does the `408` for a request body that arrives too
-    /// slowly: under `hyper-backend` it is written outside the service, and
-    /// the native backend matches it. Under `hyper-backend`, hyper also
-    /// answers some framing faults itself before the service sees the request
-    /// (a conflicting or malformed `Content-Length`, an unsupported transfer
-    /// coding); see `BACKENDS.md`.
+    /// Those stay bare. Under `hyper-backend`, hyper also answers some framing
+    /// faults itself before the service sees the request, and those stay bare
+    /// there: a conflicting or malformed `Content-Length`, and a
+    /// `Transfer-Encoding` whose last coding is not `chunked` (`gzip`), which
+    /// gets hyper's `400` rather than the native `501`. `gzip, chunked` does
+    /// reach `framing::decide` and gets a shaped `501` on both backends.
+    /// `Content-Length` with `Transfer-Encoding` is served, not refused, under
+    /// hyper. See `BACKENDS.md` for both.
     ///
-    /// When [`Limits::handler_timeout`](crate::Limits::handler_timeout) is
-    /// set, each request's head is cloned before the handler is called, so it
-    /// is still at hand for the `503`. The clone shares the read buffer: it
-    /// costs reference-count increments and a copy of the inline field array,
-    /// not the header bytes.
+    /// The head moves into the [`Request`] handed to [`call`](Self::call), so
+    /// for the `408` and the `503` it is cloned before the handler is called:
+    /// once per request, shared by both, and only when one of them can fire —
+    /// `handler_timeout` is set, or the request has a body and `body_timeout`
+    /// is not switched off. The clone costs reference-count increments and a
+    /// copy of the inline field array, not the header bytes (natively it
+    /// shares the read buffer; under `hyper-backend` the head was already
+    /// copied out of hyper's).
     #[inline]
     fn reject(&self, head: &Head, status: u16) -> Option<Response> {
         let _ = (head, status);
