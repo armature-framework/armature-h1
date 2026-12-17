@@ -3214,6 +3214,12 @@ mod tests {
         extra: Vec<(HeaderId, Bytes)>,
         /// Whether the handler never finishes.
         slow: bool,
+        /// Whether the handler reads the request body before answering.
+        reads_body: bool,
+        /// Whether `reject` answers with a streamed body.
+        stream: bool,
+        /// Whether `reject` panics.
+        panics: bool,
         calls: Rc<Cell<usize>>,
         seen: Seen,
     }
@@ -3224,6 +3230,9 @@ mod tests {
                 status: None,
                 extra: Vec::new(),
                 slow: false,
+                reads_body: false,
+                stream: false,
+                panics: false,
                 calls: Rc::new(Cell::new(0)),
                 seen: Rc::new(RefCell::new(Vec::new())),
             }
@@ -3233,10 +3242,13 @@ mod tests {
     impl H1Service for Shaping {
         type Future = std::pin::Pin<Box<dyn Future<Output = Response>>>;
 
-        fn call(&self, _req: Request) -> Self::Future {
+        fn call(&self, mut req: Request) -> Self::Future {
             self.calls.set(self.calls.get() + 1);
-            let slow = self.slow;
+            let (slow, reads_body) = (self.slow, self.reads_body);
             Box::pin(async move {
+                if reads_body {
+                    let _ = req.body.collect(1024).await;
+                }
                 if slow {
                     std::future::pending::<()>().await;
                 }
@@ -3248,6 +3260,12 @@ mod tests {
             self.seen
                 .borrow_mut()
                 .push((head.path().to_owned(), status));
+            assert!(!self.panics, "reject panicked on purpose");
+            if self.stream {
+                return Some(
+                    Response::new(status).with_body(ResponseBody::Stream(Box::pin(NeverYields))),
+                );
+            }
             let mut resp = Response::new(self.status.unwrap_or(status))
                 .header(
                     crate::header::intern("access-control-allow-origin"),
@@ -3528,37 +3546,148 @@ mod tests {
         }
     }
 
-    /// The body-timeout 408 is not offered to the hook (see `reject`'s
-    /// documentation): it stays bare, as under `hyper-backend`.
-    #[tokio::test]
-    async fn reject_is_not_called_for_a_body_timeout() {
-        struct ReadsBody(Seen);
-        impl H1Service for ReadsBody {
-            type Future = std::pin::Pin<Box<dyn Future<Output = Response>>>;
-            fn call(&self, req: Request) -> Self::Future {
-                Box::pin(echo_service(req))
-            }
-            fn reject(&self, head: &crate::Head, status: u16) -> Option<Response> {
-                self.0.borrow_mut().push((head.path().to_owned(), status));
-                Some(
-                    Response::new(status)
-                        .with_body(ResponseBody::Full(Bytes::from_static(b"rejected"))),
-                )
-            }
+    /// A stream that never yields: a rejection body that would hold the
+    /// connection forever if it were written.
+    struct NeverYields;
+    impl crate::service::futures_stream::Stream for NeverYields {
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Bytes, crate::BodyError>>> {
+            Poll::Pending
         }
-        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+    }
+
+    /// The body-timeout 408 is shaped too: the handler stalled on a body the
+    /// peer never finished, and is dropped before the 408 goes out.
+    #[tokio::test]
+    async fn reject_hook_shapes_body_timeout_408() {
+        let mut svc = Shaping::new();
+        svc.reads_body = true;
+        let seen = svc.seen.clone();
         let (out, closed) = exchange_raw(
-            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhel",
-            ReadsBody(seen.clone()),
+            b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhel",
+            svc,
             Limits {
                 body_timeout: Duration::from_millis(50),
                 ..Default::default()
             },
         )
         .await;
-        assert!(out.starts_with("HTTP/1.1 408 Request Timeout"), "{out}");
-        assert!(!out.contains("rejected"), "{out}");
+        assert!(out.starts_with("HTTP/1.1 408 Request Timeout\r\n"), "{out}");
+        assert!(out.contains("access-control-allow-origin: *\r\n"), "{out}");
+        assert!(out.contains("connection: close\r\n"), "{out}");
+        assert!(out.ends_with("rejected"), "{out}");
         assert!(closed);
-        assert!(seen.borrow().is_empty());
+        assert_eq!(*seen.borrow(), vec![("/upload".to_owned(), 408)]);
+    }
+
+    /// A streamed `reject` body has no deadline to bound it, so it is refused:
+    /// the bare answer goes out instead, and the connection still closes.
+    #[tokio::test]
+    async fn a_streamed_reject_body_falls_back_to_the_bare_answer() {
+        let mut svc = Shaping::new();
+        svc.stream = true;
+        svc.slow = true;
+        let (out, closed) = exchange_raw(
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            svc,
+            Limits {
+                handler_timeout: Some(Duration::from_millis(50)),
+                ..Default::default()
+            },
+        )
+        .await;
+        let expected = format!(
+            "HTTP/1.1 503 Service Unavailable\r\ndate: {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            date_of(&out)
+        );
+        assert_eq!(out, expected);
+        assert!(
+            closed,
+            "a never-yielding stream must not hold the connection"
+        );
+    }
+
+    /// A `reject` that panics does not lose the pipelined responses finished
+    /// before the rejected request.
+    #[tokio::test]
+    async fn a_panicking_reject_does_not_lose_held_back_responses() {
+        let mut svc = Shaping::new();
+        svc.panics = true;
+        let (out, _) = exchange_raw(
+            b"GET /first HTTP/1.1\r\nHost: a\r\n\r\nPOST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello",
+            svc,
+            Limits {
+                max_body_bytes: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+        assert!(out.ends_with("handled"), "{out}");
+    }
+
+    /// A `handler_timeout` 503 to a `HEAD` request: the fields, no body.
+    #[tokio::test]
+    async fn reject_hook_shapes_a_head_requests_503_without_a_body() {
+        let mut svc = Shaping::new();
+        svc.slow = true;
+        let (out, closed) = exchange_raw(
+            b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n",
+            svc,
+            Limits {
+                handler_timeout: Some(Duration::from_millis(50)),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 503 "), "{out}");
+        assert!(out.contains("access-control-allow-origin: *\r\n"), "{out}");
+        assert!(out.contains("connection: close\r\n"), "{out}");
+        assert!(out.ends_with("\r\n\r\n"), "{out}");
+        assert!(closed);
+    }
+
+    /// A shaped 503 for a request expecting `100-continue` whose handler never
+    /// read the body: no interim response is sent ahead of it.
+    #[tokio::test]
+    async fn a_shaped_503_owes_no_100_continue() {
+        let mut svc = Shaping::new();
+        svc.slow = true;
+        let (out, closed) = exchange_raw(
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+            svc,
+            Limits {
+                handler_timeout: Some(Duration::from_millis(50)),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 503 "), "{out}");
+        assert!(!out.contains("100 Continue"), "{out}");
+        assert!(out.ends_with("rejected"), "{out}");
+        assert!(closed);
+    }
+
+    /// An HTTP/1.0 keep-alive request's shaped rejection is answered in 1.0
+    /// and closes: the request's keep-alive does not survive a rejection.
+    #[tokio::test]
+    async fn a_shaped_rejection_closes_an_http_10_keep_alive_connection() {
+        let (out, closed) = exchange_raw(
+            b"POST / HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhelloGET / HTTP/1.0\r\n\r\n",
+            Shaping::new(),
+            Limits {
+                max_body_bytes: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.0 413 "), "{out}");
+        assert!(out.contains("connection: close\r\n"), "{out}");
+        assert!(!out.contains("keep-alive"), "{out}");
+        assert!(out.ends_with("rejected"), "{out}");
+        assert_eq!(out.matches("HTTP/1.").count(), 1, "{out}");
+        assert!(closed);
     }
 }

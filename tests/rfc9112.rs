@@ -1612,18 +1612,37 @@ fn a_held_response_is_never_cut_short_by_the_next_requests_body_deadline() {
 /// A service whose `reject` adds a CORS field and a body, as an application
 /// with per-path CORS policies would. `claim` is the status it claims, `None`
 /// for the transport's own; `slow` makes the handler never finish.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Shaping {
     claim: Option<u16>,
     slow: bool,
+    /// The handler reads the request body before answering.
+    reads_body: bool,
+    /// `reject` answers with a streamed body that never yields.
+    stream: bool,
+}
+
+/// A response body that never yields.
+struct NeverYields;
+
+impl armature_h1::service::futures_stream::Stream for NeverYields {
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<bytes::Bytes, armature_h1::BodyError>>> {
+        std::task::Poll::Pending
+    }
 }
 
 impl armature_h1::H1Service for Shaping {
     type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Response>>>;
 
-    fn call(&self, _req: Request) -> Self::Future {
-        let slow = self.slow;
+    fn call(&self, mut req: Request) -> Self::Future {
+        let (slow, reads_body) = (self.slow, self.reads_body);
         Box::pin(async move {
+            if reads_body {
+                let _ = req.body.collect(1024).await;
+            }
             if slow {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
@@ -1632,6 +1651,12 @@ impl armature_h1::H1Service for Shaping {
     }
 
     fn reject(&self, head: &armature_h1::Head, status: u16) -> Option<Response> {
+        if self.stream {
+            return Some(
+                Response::new(status)
+                    .with_body(armature_h1::ResponseBody::Stream(Box::pin(NeverYields))),
+            );
+        }
         let mut resp = Response::new(self.claim.unwrap_or(status))
             .header(
                 armature_h1::header::intern("access-control-allow-origin"),
@@ -1670,10 +1695,7 @@ fn reject_hook_shapes_the_declared_413_on_both_backends() {
             max_body_bytes: 2,
             ..quick_limits()
         },
-        Shaping {
-            claim: None,
-            slow: false,
-        },
+        Shaping::default(),
         b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhelloGET /second HTTP/1.1\r\nHost: a\r\n\r\n",
     );
     ex.assert_rejected_and_closed(413);
@@ -1699,7 +1721,7 @@ fn reject_status_is_transport_owned_on_both_backends() {
         },
         Shaping {
             claim: Some(200),
-            slow: false,
+            ..Shaping::default()
         },
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello",
     );
@@ -1716,8 +1738,8 @@ fn reject_hook_shapes_the_handler_timeout_503_on_both_backends() {
             ..quick_limits()
         },
         Shaping {
-            claim: None,
             slow: true,
+            ..Shaping::default()
         },
         b"GET /slow HTTP/1.1\r\nHost: a\r\n\r\n",
     );
@@ -1739,10 +1761,7 @@ fn reject_head_request_has_no_body_on_both_backends() {
             max_body_bytes: 2,
             ..quick_limits()
         },
-        Shaping {
-            claim: None,
-            slow: false,
-        },
+        Shaping::default(),
         b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n",
     );
     ex.assert_rejected_and_closed(413);
@@ -1759,10 +1778,7 @@ fn reject_head_request_has_no_body_on_both_backends() {
 fn reject_hook_shapes_a_framing_400_on_both_backends() {
     let ex = shaped_exchange(
         quick_limits(),
-        Shaping {
-            claim: None,
-            slow: false,
-        },
+        Shaping::default(),
         b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
     );
     ex.assert_rejected_and_closed(400);
@@ -1785,10 +1801,7 @@ fn reject_hook_shapes_a_framing_400_on_both_backends() {
 fn reject_hook_shapes_a_conflicting_content_length() {
     let ex = shaped_exchange(
         quick_limits(),
-        Shaping {
-            claim: None,
-            slow: false,
-        },
+        Shaping::default(),
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
     );
     ex.assert_rejected_and_closed(400);
@@ -1803,10 +1816,7 @@ fn reject_hook_shapes_a_conflicting_content_length() {
 fn hyper_answers_a_conflicting_content_length_bare() {
     let ex = shaped_exchange(
         quick_limits(),
-        Shaping {
-            claim: None,
-            slow: false,
-        },
+        Shaping::default(),
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
     );
     assert_eq!(ex.status(), Some(400), "{:?}", ex.body);
@@ -1816,4 +1826,144 @@ fn hyper_answers_a_conflicting_content_length_bare() {
         "{:?}",
         ex.body
     );
+}
+
+/// The `body_timeout` 408 is shaped on both backends: natively in the serve
+/// loop, under hyper by the watchdog after hyper's connection is gone.
+#[test]
+fn reject_hook_shapes_the_body_timeout_408_on_both_backends() {
+    let ex = raw_exchange_with_service(
+        Limits {
+            body_timeout: Duration::from_millis(200),
+            ..quick_limits()
+        },
+        || Shaping {
+            reads_body: true,
+            ..Shaping::default()
+        },
+        vec![b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhel".to_vec()],
+        Duration::ZERO,
+    );
+    ex.assert_rejected_and_closed(408);
+    let lower = ex.body.to_ascii_lowercase();
+    assert!(
+        lower.contains("access-control-allow-origin: *\r\n"),
+        "{lower}"
+    );
+    assert!(lower.contains("x-rejected-path: /upload\r\n"), "{lower}");
+    assert!(lower.contains("content-length: 8\r\n"), "{lower}");
+    assert!(ex.body.ends_with("\r\n\r\nrejected"), "{:?}", ex.body);
+    assert_eq!(ex.responses(), 1, "{:?}", ex.body);
+}
+
+/// `gzip, chunked` is framed by chunked, so hyper lets it through and it
+/// reaches `framing::decide` on both backends: a shaped 501.
+#[test]
+fn reject_hook_shapes_an_inner_transfer_coding_501_on_both_backends() {
+    let ex = shaped_exchange(
+        quick_limits(),
+        Shaping::default(),
+        b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+    );
+    ex.assert_rejected_and_closed(501);
+    let lower = ex.body.to_ascii_lowercase();
+    assert!(
+        lower.contains("access-control-allow-origin: *\r\n"),
+        "{lower}"
+    );
+    assert!(ex.body.ends_with("rejected"), "{:?}", ex.body);
+}
+
+/// A streamed `reject` body is refused for the bare answer: nothing would
+/// bound how long it takes, so it could outlive the very deadline that
+/// caused the rejection.
+#[test]
+fn a_streamed_reject_body_falls_back_to_the_bare_answer_on_both_backends() {
+    let ex = shaped_exchange(
+        Limits {
+            handler_timeout: Some(Duration::from_millis(300)),
+            ..quick_limits()
+        },
+        Shaping {
+            slow: true,
+            stream: true,
+            ..Shaping::default()
+        },
+        b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+    );
+    ex.assert_rejected_and_closed(503);
+    assert!(
+        ex.body
+            .to_ascii_lowercase()
+            .contains("content-length: 0\r\n"),
+        "{:?}",
+        ex.body
+    );
+    assert!(ex.body.ends_with("\r\n\r\n"), "{:?}", ex.body);
+}
+
+/// A shaped `handler_timeout` 503 to a `HEAD` request has no body.
+#[test]
+fn reject_hook_shapes_a_head_requests_503_on_both_backends() {
+    let ex = shaped_exchange(
+        Limits {
+            handler_timeout: Some(Duration::from_millis(300)),
+            ..quick_limits()
+        },
+        Shaping {
+            slow: true,
+            ..Shaping::default()
+        },
+        b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n",
+    );
+    ex.assert_rejected_and_closed(503);
+    let lower = ex.body.to_ascii_lowercase();
+    assert!(
+        lower.contains("access-control-allow-origin: *\r\n"),
+        "{lower}"
+    );
+    assert!(ex.body.ends_with("\r\n\r\n"), "{:?}", ex.body);
+}
+
+/// A shaped 503 for a request expecting `100-continue`, whose handler never
+/// read the body, sends no interim response first.
+#[test]
+fn a_shaped_503_owes_no_100_continue_on_both_backends() {
+    let ex = shaped_exchange(
+        Limits {
+            handler_timeout: Some(Duration::from_millis(300)),
+            ..quick_limits()
+        },
+        Shaping {
+            slow: true,
+            ..Shaping::default()
+        },
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+    );
+    ex.assert_rejected_and_closed(503);
+    assert!(!ex.body.contains("100 Continue"), "{:?}", ex.body);
+    assert!(ex.body.ends_with("rejected"), "{:?}", ex.body);
+}
+
+/// An HTTP/1.0 keep-alive request's shaped rejection is answered in 1.0 and
+/// closes the connection.
+#[test]
+fn a_shaped_rejection_closes_an_http_10_keep_alive_connection_on_both_backends() {
+    let ex = shaped_exchange(
+        Limits {
+            max_body_bytes: 2,
+            ..quick_limits()
+        },
+        Shaping::default(),
+        b"POST / HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhelloGET / HTTP/1.0\r\n\r\n",
+    );
+    assert!(ex.body.starts_with("HTTP/1.0 413 "), "{:?}", ex.body);
+    ex.assert_rejected_and_closed(413);
+    assert!(
+        !ex.body.to_ascii_lowercase().contains("keep-alive"),
+        "{:?}",
+        ex.body
+    );
+    assert!(ex.body.ends_with("rejected"), "{:?}", ex.body);
+    assert_eq!(ex.responses(), 1, "{:?}", ex.body);
 }
