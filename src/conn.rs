@@ -482,6 +482,10 @@ where
                 st.body_finished = false;
             }
 
+            // Whether a body is awaited at all, read before `kind` moves into
+            // the `Body`: without one, `body_timeout` can never answer 408.
+            let awaits_body =
+                !matches!(kind, framing::BodyKind::None | framing::BodyKind::Length(0));
             let dyn_io: Rc<RefCell<dyn BodyIo>> = self.shared.clone();
             // Shared with the body so the loop can tell, after the handler
             // returns, whether the body was consumed to its end.
@@ -524,10 +528,16 @@ where
             // every wrapper or block boundary they pass through is another copy
             // of it — on the keep-alive path, more than parsing the head costs.
             let mut produced: Option<Response> = None;
-            // The head moves into the `Request`, and a `handler_timeout` 503 is
-            // offered to `H1Service::reject` with it, so a copy is kept — only
-            // when that 503 can happen. The copy shares the read buffer.
-            let reject_head = self.handler_deadline.is_some().then(|| head.clone());
+            // The head moves into the `Request`, and the handler window's own
+            // failures — the `handler_timeout` 503, the `body_timeout` 408 —
+            // are offered to `H1Service::reject` with it. So one copy is kept,
+            // shared by both, and only when one of them can happen: a
+            // `handler_timeout` is set, or a body is awaited under a deadline.
+            // The copy shares the read buffer: reference counts and the inline
+            // field array, not the header bytes.
+            let reject_head = (self.handler_deadline.is_some()
+                || (awaits_body && self.body_deadline_at.is_some()))
+            .then(|| head.clone());
             // Pinned as an `Option` so it can be dropped in place the moment it
             // has produced its response — or fails — rather than at the end of
             // the iteration: a hand-written future that keeps its `Request`
@@ -646,12 +656,11 @@ where
             // lock — is dropped before the error response is written, rather
             // than kept alive for as long as that write takes.
             //
-            // Only the 503 is offered to `H1Service::reject`. The 408 answers
-            // a peer that stalled mid-body; the hyper backend writes it outside
-            // the service, so it stays bare here too, for parity.
+            // Both the 408 and the 503 are offered to `H1Service::reject`;
+            // `reject_head` is kept whenever either can fire.
             if let Some(status) = failed {
                 call.set(None);
-                match reject_head.as_ref().filter(|_| status == 503) {
+                match reject_head.as_ref() {
                     Some(head) => self.write_rejection(head, status).await?,
                     None => self.write_error(version, status).await?,
                 }

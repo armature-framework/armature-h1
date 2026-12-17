@@ -391,6 +391,65 @@ async fn write_error_close<IO: AsyncRead + AsyncWrite + Unpin>(
     let _ = io.flush().await;
 }
 
+/// Write the service's shaped rejection for `head` after hyper's future is
+/// gone, then leave the connection to close.
+///
+/// Byte-for-byte what the native loop's `write_rejection` emits through
+/// `write_response` for the same response: the same writer, the configured
+/// `Server` field unless the response names one, `Connection: close`, and no
+/// body for a `HEAD`. `resp` has been through
+/// [`shaped_rejection`](crate::service::shaped_rejection), so its status is
+/// the transport's, its framing fields are gone and its body is never a
+/// stream.
+async fn write_shaped_close<IO: AsyncRead + AsyncWrite + Unpin>(
+    shared: &Rc<RefCell<IoShared<IO>>>,
+    date: &Rc<RefCell<DateCache>>,
+    cfg: &ConnConfig,
+    head: &crate::Head,
+    resp: &crate::Response,
+) {
+    let mut headers = resp.headers.clone();
+    if let Some(name) = &cfg.server_name
+        && !headers
+            .iter()
+            .any(|(id, _)| id.canonical() == &crate::HeaderId::Server)
+    {
+        headers.push((crate::HeaderId::Server, name.clone()));
+    }
+    let body = match &resp.body {
+        crate::ResponseBody::Full(b) => OutBody::Fixed(b.clone()),
+        _ => OutBody::None,
+    };
+    let is_head_request = head.method == crate::Method::Head;
+    let mut out = bytes::BytesMut::new();
+    {
+        let mut date = date.borrow_mut();
+        let date_bytes = date.get(std::time::SystemTime::now());
+        write::write_head_for(
+            &mut out,
+            head.version,
+            &ResponseHead {
+                status: resp.status,
+                headers,
+            },
+            &body,
+            date_bytes,
+            false,
+            is_head_request,
+        );
+    }
+    if let OutBody::Fixed(b) = &body
+        && !is_head_request
+        && !write::forbids_body_framing(resp.status)
+    {
+        out.extend_from_slice(b);
+    }
+    let mut io = SharedIo(shared.clone());
+    use tokio::io::AsyncWriteExt;
+    let _ = io.write_all(&out).await;
+    let _ = io.flush().await;
+}
+
 /// Walk the error source chain for an `io::Error` to preserve error-kind
 /// parity with the native loop where possible.
 ///
@@ -437,6 +496,10 @@ impl Backend for HyperBackend {
         let upgrade_slot = Rc::new(RefCell::new(None));
         let sent_101 = Rc::new(Cell::new(false));
         let req_version = Rc::new(Cell::new(Version::Http11));
+        let reject_head = Rc::new(RefCell::new(None));
+        // Kept for the watchdog's 408, which is written after the bridge (and
+        // hyper's connection with it) is gone.
+        let reject_service = service.clone();
         let bridge = Bridge {
             service,
             cfg: cfg.clone(),
@@ -444,6 +507,7 @@ impl Backend for HyperBackend {
             sent_101: sent_101.clone(),
             phase: clock.clone(),
             req_version: req_version.clone(),
+            reject_head: reject_head.clone(),
             peer,
         };
 
@@ -583,11 +647,30 @@ impl Backend for HyperBackend {
                     // — pinning the task, the fd and the shared IO with no
                     // timeout at all. `write_timeout` is the deadline that
                     // governs every other write on the connection.
+                    //
+                    // A body-phase 408 has a head, kept by the bridge, so it
+                    // is offered to `H1Service::reject` as natively. The
+                    // handler's future went with `conn`, so nothing it held
+                    // is alive while the service's `reject` runs.
+                    let shaped = match phase {
+                        Phase::Handler => reject_head.borrow_mut().take().and_then(|head| {
+                            crate::service::shaped_rejection(reject_service.reject(&head, 408), 408)
+                                .map(|resp| (head, resp))
+                        }),
+                        _ => None,
+                    };
                     deadline.arm(cfg.limits.write_timeout);
                     tokio::select! {
                         biased;
                         () = deadline.expired() => {}
-                        () = write_error_close(&shared, &date, version, 408) => {}
+                        () = async {
+                            match &shaped {
+                                Some((head, resp)) => {
+                                    write_shaped_close(&shared, &date, &cfg, head, resp).await;
+                                }
+                                None => write_error_close(&shared, &date, version, 408).await,
+                            }
+                        } => {}
                     }
                 }
                 Ok(None)

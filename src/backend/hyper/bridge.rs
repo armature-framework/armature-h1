@@ -130,6 +130,13 @@ pub(crate) struct Bridge<S> {
     /// writes on a body-phase expiry: the native loop echoes the request's
     /// version there (`conn.rs`, `write_error(version, 408)`).
     pub(crate) req_version: Rc<Cell<Version>>,
+    /// A copy of the head of the request whose handler is running, kept while
+    /// a `body_timeout` 408 or `handler_timeout` 503 can answer it, so either
+    /// can be offered to [`H1Service::reject`]. Shared with the watchdog,
+    /// which writes the 408 after hyper's future is gone; `None` outside the
+    /// handler window and when neither deadline applies. One copy per
+    /// request, shared by both answers.
+    pub(crate) reject_head: Rc<RefCell<Option<Head>>>,
     /// Stamped onto every bridged request, matching the native loop's
     /// [`Request::peer`](crate::Request::peer). Taken from the accept call
     /// rather than from hyper, which does not carry the address.
@@ -152,6 +159,7 @@ impl<S: H1Service + 'static>
         let sent_101 = self.sent_101.clone();
         let phase = self.phase.clone();
         let req_version = self.req_version.clone();
+        let reject_head = self.reject_head.clone();
         let peer = self.peer;
 
         Box::pin(async move {
@@ -166,9 +174,8 @@ impl<S: H1Service + 'static>
             // bounds the wait.
             phase.leave_write().await;
             phase.set(Phase::Handler);
-            phase.set_body_deadline(
-                tokio::time::Instant::now().checked_add(cfg.limits.body_timeout),
-            );
+            let body_deadline = tokio::time::Instant::now().checked_add(cfg.limits.body_timeout);
+            phase.set_body_deadline(body_deadline);
             // Recorded before anything can fail so a 408 raised anywhere in
             // this window carries the request's version, as native's does.
             req_version.set(from_wire(req.version()).unwrap_or(Version::Http11));
@@ -232,6 +239,12 @@ impl<S: H1Service + 'static>
             let body_io: Rc<RefCell<dyn crate::service::BodyIo>> = Rc::new(RefCell::new(
                 HyperBodyIo::new(incoming, trailers_slot.clone()).with_clock(phase.clone()),
             ));
+            // As natively: only a body awaited under a deadline can earn the
+            // watchdog's 408.
+            let awaits_body = !matches!(
+                kind,
+                crate::framing::BodyKind::None | crate::framing::BodyKind::Length(0)
+            );
             let body = Body::from_backend(
                 kind,
                 body_io,
@@ -241,27 +254,39 @@ impl<S: H1Service + 'static>
                 trailers_slot,
             );
 
-            // The head moves into the `Request`; a copy is kept for the 503,
-            // as natively, and only when that 503 can happen.
-            let timeout = cfg
-                .limits
-                .handler_timeout
-                .map(|after| (after, head.clone()));
+            // The head moves into the `Request`; one copy is kept for the 503
+            // and the watchdog's 408, as natively, and only when one of them
+            // can happen.
+            *reject_head.borrow_mut() = (cfg.limits.handler_timeout.is_some()
+                || (awaits_body && body_deadline.is_some()))
+            .then(|| head.clone());
             let call = service.call(Request { head, body, peer });
             // Parity with `conn::Connection::serve`: `handler_timeout` bounds
             // the handler and answers a 503 — bare, the same `reject` shape
             // native's `write_error` produces, unless the service shapes it —
             // then the connection closes. The timed-out handler is dropped
             // before the 503 is built, as natively.
-            let mut resp = match timeout {
-                Some((after, head)) => match tokio::time::timeout(after, call).await {
+            let mut resp = match cfg.limits.handler_timeout {
+                Some(after) => match tokio::time::timeout(after, call).await {
                     Ok(resp) => resp,
                     Err(_) => {
-                        return Ok(shaped_reject(&*service, &head, 503, &cfg, phase));
+                        let head = reject_head.borrow_mut().take();
+                        return Ok(match head {
+                            Some(head) => shaped_reject(&*service, &head, 503, &cfg, phase),
+                            // Unreachable: the copy is kept whenever a
+                            // `handler_timeout` is set.
+                            None => {
+                                phase.set(Phase::Write);
+                                reject(503, version, phase)
+                            }
+                        });
                     }
                 },
                 None => call.await,
             };
+            // The handler window is over: no 408 or 503 can answer this
+            // request any more.
+            reject_head.borrow_mut().take();
             // Parity with `conn::write_response`: a status no final response
             // can carry becomes a 500, without the fields and body that went
             // with it, and the connection closes.
