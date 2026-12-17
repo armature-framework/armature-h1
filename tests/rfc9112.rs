@@ -1606,3 +1606,214 @@ fn a_held_response_is_never_cut_short_by_the_next_requests_body_deadline() {
         &rest[run..run.saturating_add(60).min(rest.len())]
     );
 }
+
+// ======================= the `reject` hook =======================
+
+/// A service whose `reject` adds a CORS field and a body, as an application
+/// with per-path CORS policies would. `claim` is the status it claims, `None`
+/// for the transport's own; `slow` makes the handler never finish.
+#[derive(Clone, Copy)]
+struct Shaping {
+    claim: Option<u16>,
+    slow: bool,
+}
+
+impl armature_h1::H1Service for Shaping {
+    type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Response>>>;
+
+    fn call(&self, _req: Request) -> Self::Future {
+        let slow = self.slow;
+        Box::pin(async move {
+            if slow {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Response::text("handled")
+        })
+    }
+
+    fn reject(&self, head: &armature_h1::Head, status: u16) -> Option<Response> {
+        let mut resp = Response::new(self.claim.unwrap_or(status))
+            .header(
+                armature_h1::header::intern("access-control-allow-origin"),
+                bytes::Bytes::from_static(b"*"),
+            )
+            .header(
+                armature_h1::header::intern("x-rejected-path"),
+                bytes::Bytes::copy_from_slice(head.path().as_bytes()),
+            )
+            .header(
+                armature_h1::HeaderId::ContentLength,
+                bytes::Bytes::from_static(b"999"),
+            )
+            .with_body(armature_h1::ResponseBody::Full(bytes::Bytes::from_static(
+                b"rejected",
+            )));
+        resp.headers.push((
+            armature_h1::HeaderId::Connection,
+            bytes::Bytes::from_static(b"keep-alive"),
+        ));
+        Some(resp)
+    }
+}
+
+fn shaped_exchange(limits: Limits, svc: Shaping, raw: &'static [u8]) -> Exchange {
+    raw_exchange_with_service(limits, move || svc, vec![raw.to_vec()], Duration::ZERO)
+}
+
+/// A declared `Content-Length` over the limit gets the service's fields and
+/// body on the transport's 413, still closed, on either backend. The trailing
+/// request is never served.
+#[test]
+fn reject_hook_shapes_the_declared_413_on_both_backends() {
+    let ex = shaped_exchange(
+        Limits {
+            max_body_bytes: 2,
+            ..quick_limits()
+        },
+        Shaping {
+            claim: None,
+            slow: false,
+        },
+        b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhelloGET /second HTTP/1.1\r\nHost: a\r\n\r\n",
+    );
+    ex.assert_rejected_and_closed(413);
+    let lower = ex.body.to_ascii_lowercase();
+    assert!(
+        lower.contains("access-control-allow-origin: *\r\n"),
+        "{lower}"
+    );
+    assert!(lower.contains("x-rejected-path: /upload\r\n"), "{lower}");
+    assert!(lower.contains("content-length: 8\r\n"), "{lower}");
+    assert!(!lower.contains("keep-alive"), "{lower}");
+    assert!(ex.body.ends_with("\r\n\r\nrejected"), "{:?}", ex.body);
+    assert_eq!(ex.responses(), 1, "{:?}", ex.body);
+}
+
+/// The status is the transport's, whatever `reject` claims.
+#[test]
+fn reject_status_is_transport_owned_on_both_backends() {
+    let ex = shaped_exchange(
+        Limits {
+            max_body_bytes: 2,
+            ..quick_limits()
+        },
+        Shaping {
+            claim: Some(200),
+            slow: false,
+        },
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    ex.assert_rejected_and_closed(413);
+    assert!(ex.body.ends_with("rejected"), "{:?}", ex.body);
+}
+
+/// The `handler_timeout` 503 carries the service's fields too.
+#[test]
+fn reject_hook_shapes_the_handler_timeout_503_on_both_backends() {
+    let ex = shaped_exchange(
+        Limits {
+            handler_timeout: Some(Duration::from_millis(300)),
+            ..quick_limits()
+        },
+        Shaping {
+            claim: None,
+            slow: true,
+        },
+        b"GET /slow HTTP/1.1\r\nHost: a\r\n\r\n",
+    );
+    ex.assert_rejected_and_closed(503);
+    let lower = ex.body.to_ascii_lowercase();
+    assert!(
+        lower.contains("access-control-allow-origin: *\r\n"),
+        "{lower}"
+    );
+    assert!(lower.contains("x-rejected-path: /slow\r\n"), "{lower}");
+    assert!(ex.body.ends_with("rejected"), "{:?}", ex.body);
+}
+
+/// A shaped rejection of a `HEAD` request has the fields and no body.
+#[test]
+fn reject_head_request_has_no_body_on_both_backends() {
+    let ex = shaped_exchange(
+        Limits {
+            max_body_bytes: 2,
+            ..quick_limits()
+        },
+        Shaping {
+            claim: None,
+            slow: false,
+        },
+        b"HEAD / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n",
+    );
+    ex.assert_rejected_and_closed(413);
+    let lower = ex.body.to_ascii_lowercase();
+    assert!(
+        lower.contains("access-control-allow-origin: *\r\n"),
+        "{lower}"
+    );
+    assert!(ex.body.ends_with("\r\n\r\n"), "{:?}", ex.body);
+}
+
+/// A framing rejection other than 413 is offered to the hook as well.
+#[test]
+fn reject_hook_shapes_a_framing_400_on_both_backends() {
+    let ex = shaped_exchange(
+        quick_limits(),
+        Shaping {
+            claim: None,
+            slow: false,
+        },
+        b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    );
+    ex.assert_rejected_and_closed(400);
+    let lower = ex.body.to_ascii_lowercase();
+    assert!(
+        lower.contains("access-control-allow-origin: *\r\n"),
+        "{lower}"
+    );
+    assert!(ex.body.ends_with("rejected"), "{:?}", ex.body);
+}
+
+/// A framing fault hyper refuses during head parsing never reaches the bridge,
+/// so it is not offered to `reject` there.
+#[test]
+#[cfg_attr(
+    feature = "hyper-backend",
+    ignore = "see BACKENDS.md: rejections offered to H1Service::reject \
+              (hyper answers a conflicting Content-Length itself)"
+)]
+fn reject_hook_shapes_a_conflicting_content_length() {
+    let ex = shaped_exchange(
+        quick_limits(),
+        Shaping {
+            claim: None,
+            slow: false,
+        },
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
+    );
+    ex.assert_rejected_and_closed(400);
+    assert!(ex.body.ends_with("rejected"), "{:?}", ex.body);
+}
+
+/// Positive twin for the hyper backend: the same request gets hyper's own bare
+/// `400` and a close. A hyper version that starts handing it to the service
+/// should fail here, prompting the BACKENDS.md row to go.
+#[test]
+#[cfg(feature = "hyper-backend")]
+fn hyper_answers_a_conflicting_content_length_bare() {
+    let ex = shaped_exchange(
+        quick_limits(),
+        Shaping {
+            claim: None,
+            slow: false,
+        },
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
+    );
+    assert_eq!(ex.status(), Some(400), "{:?}", ex.body);
+    assert!(ex.closed, "{:?}", ex.body);
+    assert!(
+        !ex.body.to_ascii_lowercase().contains("access-control"),
+        "{:?}",
+        ex.body
+    );
+}
