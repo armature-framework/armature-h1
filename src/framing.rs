@@ -320,7 +320,7 @@ pub fn decide(head: &Head, limits: &Limits) -> Result<BodyKind, FramingError> {
         // so `chunked\xC2\xA0` (NBSP) would become `chunked` here while a front
         // proxy that only strips SP/HTAB sees an unknown coding. Any non-ASCII
         // byte in a framing field is rejected outright.
-        let mut codings: smallvec::SmallVec<[&[u8]; 4]> = smallvec::SmallVec::new();
+        let mut codings: smallvec::SmallVec<&[u8], 4> = smallvec::SmallVec::new();
         for value in head.all(&HeaderId::TransferEncoding) {
             if !value.is_ascii() {
                 return Err(FramingError::ChunkedNotFinal);
