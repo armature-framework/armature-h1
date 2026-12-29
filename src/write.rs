@@ -448,7 +448,7 @@ pub(crate) fn write_head_for(
     // chunked body and then emit both, whose combined final coding is `gzip` —
     // an undelimited response with chunk frames in it. See the count check
     // below.
-    let mut field_writable: smallvec::SmallVec<[bool; 16]> =
+    let mut field_writable: smallvec::SmallVec<bool, 16> =
         smallvec::SmallVec::with_capacity(resp.headers.len());
     let mut has_date = false;
     let mut handler_len: Option<&Bytes> = None;

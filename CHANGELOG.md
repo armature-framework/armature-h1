@@ -7,6 +7,10 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** requires `smallvec` 2.0 (was 1.16). `HeaderVec` is now `SmallVec<(HeaderId, Bytes), 16>`, smallvec 2's spelling of the same sixteen inline slots.
+
 ## [0.7.3] - 2026-12-17
 
 ### Added

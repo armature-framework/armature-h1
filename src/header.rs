@@ -303,7 +303,7 @@ impl HeaderId {
 /// Sixteen inline slots covers the overwhelming majority of real requests, so
 /// the list itself does not allocate. Values are [`Bytes`] slices of the
 /// connection read buffer.
-pub type HeaderVec = SmallVec<[(HeaderId, Bytes); 16]>;
+pub type HeaderVec = SmallVec<(HeaderId, Bytes), 16>;
 
 /// The first value for `id`, or `None`.
 ///
